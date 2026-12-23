@@ -1,0 +1,197 @@
+name: Donation Service DevSecOps
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: donation-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build e testes Go
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Verificar módulos Go
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+
+      - name: Executar testes com detector de corridas
+        run: go test -mod=readonly -race -cover ./...
+
+      - name: Compilar aplicação
+        run: go build -mod=readonly -trimpath -o "$RUNNER_TEMP/donation-service" .
+
+  lint:
+    name: Lint e análise estática
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Verificar formatação com gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Arquivos que precisam de gofmt:\n%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Executar golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.16.0
+          args: --timeout=5m
+
+  security:
+    name: SAST e SCA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Analisar código Go com gosec
+        uses: securego/gosec@deb54465fea23d19a77f037e11e6589021f8501d # v2.29.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          args: -severity high -confidence medium -exclude-generated ./...
+
+      - name: Varrer módulos Go com Trivy
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL
+          exit-code: "1"
+
+  container:
+    name: Build e varredura da imagem
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [test, lint, security]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: donation
+          POSTGRES_PASSWORD: donation-ci
+          POSTGRES_DB: donation_ci
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U donation -d donation_ci"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      IMAGE_TAG: sha-${{ github.sha }}
+      LOCAL_IMAGE: donation-service:sha-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Construir imagem
+        run: docker build --tag "$LOCAL_IMAGE" .
+
+      - name: Validar saúde e doações com PostgreSQL
+        shell: bash
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          POSTGRES_NETWORK: ${{ job.services.postgres.network }}
+          DATABASE_URL: postgresql://donation:donation-ci@postgres:5432/donation_ci?sslmode=disable
+        run: |
+          docker exec --interactive "$POSTGRES_CONTAINER" psql -U donation -d donation_ci \
+            -v ON_ERROR_STOP=1 < db/init.sql
+          container_id=$(docker run --detach --network "$POSTGRES_NETWORK" \
+            --publish 127.0.0.1::8082 --env DATABASE_URL "$LOCAL_IMAGE")
+          trap 'if [[ $? -ne 0 ]]; then docker logs "$container_id"; fi; docker rm --force "$container_id" >/dev/null' EXIT
+
+          address=$(docker port "$container_id" 8082/tcp)
+          base_url="http://$address"
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 "$base_url/health" \
+            | jq -e '.status == "ok" and .service == "donation-service"'
+          response_file="$RUNNER_TEMP/donation-response.json"
+          status=$(curl -fsS --write-out '%{http_code}' --output "$response_file" \
+            --header 'Content-Type: application/json' \
+            --data '{"ngo_id":42,"amount":12.50,"donor_name":"CI"}' "$base_url/donations")
+          [[ "$status" == 201 ]]
+          jq -e '.ngo_id == 42 and .amount == 12.5 and .status == "APPROVED" and .id > 0' "$response_file"
+          donation_id=$(jq '.id' "$response_file")
+          curl -fsS "$base_url/donations" | jq -e --argjson id "$donation_id" 'any(.[]; .id == $id)'
+
+      - name: Varrer imagem local com Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          scanners: vuln
+          severity: CRITICAL
+          exit-code: "1"
+
+      - name: Publicar imagem no ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'solidarytech-donation-service' }}
+        run: |
+          repository=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+            --query 'repositories[0].[repositoryUri,imageTagMutability]' --output text)
+          read -r repository_uri mutability <<< "$repository"
+          if [[ "$mutability" != IMMUTABLE ]]; then
+            echo "::error::Configure $ECR_REPOSITORY com imageTagMutability=IMMUTABLE."
+            exit 1
+          fi
+
+          remote_image="$repository_uri:$IMAGE_TAG"
+          tag_status=$(aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$IMAGE_TAG" --query 'failures[0].failureCode' --output text)
+          case "$tag_status" in
+            None)
+              echo "Imagem já publicada: $remote_image" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            ImageNotFound) ;;
+            *)
+              echo "::error::Não foi possível verificar a tag $IMAGE_TAG no ECR ($tag_status)."
+              exit 1
+              ;;
+          esac
+
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${repository_uri%%/*}"
+          docker tag "$LOCAL_IMAGE" "$remote_image"
+          docker push "$remote_image"
+          echo "Imagem publicada: $remote_image" >> "$GITHUB_STEP_SUMMARY"
